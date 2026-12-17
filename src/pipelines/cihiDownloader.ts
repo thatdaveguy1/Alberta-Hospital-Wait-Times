@@ -1,8 +1,8 @@
-// CIHI NHEX 2025 Downloader & Parser
-// Downloads the NHEX 2025 full data tables ZIP from CIHI, extracts the XLSX
+// CIHI NHEX 2026 Downloader & Parser
+// Downloads the NHEX 2026 full data tables ZIP from CIHI, extracts the XLSX
 // workbooks, and parses them with SheetJS (xlsx) to populate data-spending.json.
 //
-// Published Nov 27, 2025 — contains finalized 2023 actuals + preliminary 2024/2025 forecasts.
+// Published November 2026. The address carries the release year, so it must be updated every November.
 // This pipeline excludes forecast-category rows and never preserves hand-authored
 // hospital activity / efficiency / GDP fields from prior JSON payloads.
 //
@@ -39,15 +39,15 @@ import {
 } from './cihiNationalCapacity';
 
 const NHEX_ZIP_URL =
-  'https://www.cihi.ca/sites/default/files/document/nhex-2025-full-data-tables-en.zip';
+  'https://www.cihi.ca/sites/default/files/document/nhex-2026-full-data-tables-en.zip';
 const SPENDING_FILE = path.join(process.cwd(), 'data-spending.json');
 const RATE_LIMIT_MS = 2000;
 const USER_AGENT =
   'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36';
 
 // XLSX filenames inside the ZIP that we need.
-const OPEN_DATA_FILE = 'nhex-open-data-2025-en.xlsx';
-const SERIES_D1_FILE = 'nhex-series-d1-2025-en.xlsx';
+const OPEN_DATA_FILE = 'nhex-open-data-2026-en.xlsx';
+const SERIES_D1_FILE = 'nhex-series-d1-2026-en.xlsx';
 
 // Provinces / national rollups we recognise in CIHI workbooks.
 const PROVINCE_NAMES = [
@@ -188,7 +188,7 @@ function mergeAndWrite(
 }
 
 // ---------------------------------------------------------------------------
-// Table O.1 extraction (nhex-open-data-2025-en.xlsx)
+// Table O.1 extraction (nhex-open-data-2026-en.xlsx)
 // ---------------------------------------------------------------------------
 
 // Table O.1 column layout (header at row 2, 0-indexed):
@@ -524,7 +524,7 @@ function extractProvincialUseOfFunds(tableRows: TableO1Row[]): ProvincialUseOfFu
 }
 
 // ---------------------------------------------------------------------------
-// Series D1 extraction (nhex-series-d1-2025-en.xlsx, Alberta sheet)
+// Series D1 extraction (nhex-series-d1-2026-en.xlsx, Alberta sheet)
 // ---------------------------------------------------------------------------
 
 // Series D1 Alberta sheet has 3 tables:
@@ -643,13 +643,13 @@ function extractUseOfFunds(sheet: XLSX.WorkSheet) {
 export async function run(): Promise<SyncResult> {
   const startTime = Date.now();
   const timestamp = new Date().toISOString();
-  console.log('[CIHIDownloader] Starting NHEX 2025 ZIP download + parse');
+  console.log('[CIHIDownloader] Starting NHEX 2026 ZIP download + parse');
 
   try {
     // 1. Rate-limit before download.
     await sleep(RATE_LIMIT_MS);
 
-    // 2. Download the NHEX 2025 full data tables ZIP.
+    // 2. Download the NHEX 2026 full data tables ZIP.
     console.log(`[CIHIDownloader] Downloading: ${NHEX_ZIP_URL}`);
     let zipBuffer: Buffer;
     try {
@@ -798,7 +798,7 @@ export async function run(): Promise<SyncResult> {
         recordsWritten: 0,
         durationMs: Date.now() - startTime,
         timestamp,
-        error: 'No workbook rows matched the expected NHEX 2025 shapes',
+        error: 'No workbook rows matched the expected NHEX 2026 shapes',
       };
     }
 
@@ -811,31 +811,31 @@ export async function run(): Promise<SyncResult> {
       NATIONAL_SPENDING_COMPARE: buildMetadataEntry({
         updateType: 'auto',
         source:
-          'CIHI NHEX 2025 Table O.1 (non-forecast rows); bedsPer100k from CIHI indicator 877 + NHEX population; costPerStandardStay from CIHI indicator 823 (CSHS)',
-        sourceVintage: `${nationalSpendingYear} calendar year (NHEX 2025 Table O.1 latest non-forecast year; GDP share not sourced)`,
+          'CIHI NHEX 2026 Table O.1 (non-forecast rows); bedsPer100k from CIHI indicator 877 + NHEX population; costPerStandardStay from CIHI indicator 823 (CSHS)',
+        sourceVintage: `${nationalSpendingYear} calendar year (NHEX 2026 Table O.1 latest non-forecast year; GDP share not sourced)`,
         lastUpdated: timestamp,
       }),
       ALBERTA_USE_OF_FUNDS: buildMetadataEntry({
         updateType: 'auto',
-        source: 'CIHI NHEX 2025 full data tables (Series D1, Alberta sheet, non-forecast years)',
-        sourceVintage: `Fiscal year ${useOfFundsFiscalYear} (NHEX 2025 Series D1 Alberta use of funds, latest non-forecast year)`,
+        source: 'CIHI NHEX 2026 full data tables (Series D1, Alberta sheet, non-forecast years)',
+        sourceVintage: `Fiscal year ${useOfFundsFiscalYear} (NHEX 2026 Series D1 Alberta use of funds, latest non-forecast year)`,
         lastUpdated: timestamp,
       }),
       ALBERTA_ACTIVITY_VOLUME_TREND: buildMetadataEntry({
         updateType: 'auto',
-        source: 'CIHI NHEX 2025 Table O.1 Alberta total health expenditure only',
-        sourceVintage: `Fiscal years ${activityMinYear} to ${activityMaxYear} (NHEX 2025 Table O.1; forecast-marked rows excluded where present; activity/volume fields not sourced)`,
+        source: 'CIHI NHEX 2026 Table O.1 Alberta total health expenditure only',
+        sourceVintage: `Fiscal years ${activityMinYear} to ${activityMaxYear} (NHEX 2026 Table O.1; forecast-marked rows excluded where present; activity/volume fields not sourced)`,
         lastUpdated: timestamp,
       }),
       PROVINCIAL_SPENDING_TREND: buildMetadataEntry({
         updateType: 'auto',
-        source: 'CIHI NHEX 2025 Table O.1 (public + private per-capita by province/year)',
-        sourceVintage: `Calendar years ${trendMinYear} to ${trendMaxYear} (NHEX 2025 Table O.1 non-forecast rows)`,
+        source: 'CIHI NHEX 2026 Table O.1 (public + private per-capita by province/year)',
+        sourceVintage: `Calendar years ${trendMinYear} to ${trendMaxYear} (NHEX 2026 Table O.1 non-forecast rows)`,
         lastUpdated: timestamp,
       }),
       PROVINCIAL_USE_OF_FUNDS: buildMetadataEntry({
         updateType: 'auto',
-        source: 'CIHI NHEX 2025 Table O.1 public-sector use of funds by province',
+        source: 'CIHI NHEX 2026 Table O.1 public-sector use of funds by province',
         sourceVintage: `${nationalSpendingYear} calendar year (public sector shares of provincial public total)`,
         lastUpdated: timestamp,
       }),

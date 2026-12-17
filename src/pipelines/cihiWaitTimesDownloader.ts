@@ -33,7 +33,7 @@ import {
 import type { ImagingWaitTrend } from '../diagnosticData';
 
 const XLSX_URL =
-  'https://www.cihi.ca/sites/default/files/document/wait-times-priority-procedures-in-canada-2008-2025-data-tables-en.xlsx';
+  'https://www.cihi.ca/sites/default/files/document/wait-times-priority-province-canada-2008-2025-data-tables-en.xlsx';
 const LANDING_URL = 'https://www.cihi.ca/en/wait-times-in-canada-2026';
 const DIAGNOSTIC_FILE = path.join(process.cwd(), 'data-diagnostic.json');
 const SURGICAL_FILE = path.join(process.cwd(), 'data-surgical.json');
