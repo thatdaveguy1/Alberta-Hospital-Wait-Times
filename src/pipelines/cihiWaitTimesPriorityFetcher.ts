@@ -4,7 +4,7 @@
 // 2008-2025 data tables XLSX. Cancer-indicator rows are dropped.
 //
 // Source:
-//   https://www.cihi.ca/sites/default/files/document/wait-times-priority-procedures-in-canada-2008-2025-data-tables-en.xlsx
+//   https://www.cihi.ca/sites/default/files/document/wait-times-priority-province-canada-2008-2025-data-tables-en.xlsx
 //
 // Writes to:
 //   - data-surgical.json: CIHI_PRIORITY_PROCEDURE_WAITS
@@ -31,7 +31,7 @@ const USER_AGENT =
   'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36';
 
 const WAIT_TIMES_URL =
-  'https://www.cihi.ca/sites/default/files/document/wait-times-priority-procedures-in-canada-2008-2025-data-tables-en.xlsx';
+  'https://www.cihi.ca/sites/default/files/document/wait-times-priority-province-canada-2008-2025-data-tables-en.xlsx';
 
 interface LoadedJson {
   [key: string]: unknown;

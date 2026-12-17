@@ -351,6 +351,11 @@ Record mistakes and their solutions here. Read before each sprint to avoid repea
 - **Solution:** Use the NHEX 2025 full data tables ZIP: `https://www.cihi.ca/sites/default/files/document/nhex-2025-full-data-tables-en.zip`. Contains finalized 2023 actuals + preliminary 2024-2025 forecasts.
 - **Prevention:** Check the current release year before hardcoding NHEX URLs. CIHI publishes NHEX annually in late November.
 
+### Lesson: CIHI renames its files each year, and old addresses return 404
+- **Mistake:** NHEX 2026 replaced the 2025 file in November 2026, and the wait-times workbook was renamed. Four sources failed every day for weeks while the site kept showing old numbers.
+- **Solution:** Use `nhex-2026-full-data-tables-en.zip` and `wait-times-priority-province-canada-2008-2025-data-tables-en.xlsx`.
+- **Prevention:** Each November, check CIHI's landing pages for new addresses.
+
 ### Lesson: Open Alberta CKAN has LGA-level health inequity data
 - **Mistake:** Assumed health inequity data was only available in PDF reports. Actually, Open Alberta CKAN API has 91 structured XLSX tables at LGA (Local Government Area) level.
 - **Solution:** Download XLSX tables directly from `open.alberta.ca/dataset/.../resource/.../download/table-10.1.xlsx`. Pivot the tidy/long layout by LOCAL_NAME to build per-LGA profiles.
