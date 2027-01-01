@@ -392,7 +392,8 @@ export async function pushToCloudflare(domain: string, data: unknown): Promise<P
  * `data-diagnostic.json`, `data-sync-status.json`) atomically under the
  * cross-process collector lock so they can be pushed in 1 KV write.
  */
-export function buildFastTierBundleFromDisk(cwd = process.cwd()): FastTierBundle {
+export function buildFastTierBundleFromDisk(): FastTierBundle {
+  const cwd = process.cwd();
   return withCollectorLockSync(() => {
     const bundle: FastTierBundle = { version: 1 };
     for (const [field, filename] of Object.entries(FAST_TIER_SOURCE_FILES) as Array<
@@ -402,7 +403,10 @@ export function buildFastTierBundleFromDisk(cwd = process.cwd()): FastTierBundle
       if (!fs.existsSync(filePath)) continue;
       try {
         const raw = fs.readFileSync(filePath, 'utf8');
-        bundle[field] = JSON.parse(raw) as unknown;
+        const parsed = JSON.parse(raw) as unknown;
+        if (parsed !== undefined && parsed !== null) {
+          bundle[field] = parsed;
+        }
       } catch (err) {
         console.warn(
           `[PushClient] Skipping unreadable ${filename} in fast-tier bundle: ${
@@ -419,8 +423,8 @@ export function buildFastTierBundleFromDisk(cwd = process.cwd()): FastTierBundle
  * Push `er-waittimes`, `diagnostic`, and `sync-status` together as a single
  * `fast-tier` KV entry (1 KV write every 10 minutes instead of 3).
  */
-export async function pushFastTierBundle(cwd = process.cwd()): Promise<PushResult> {
-  const bundle = buildFastTierBundleFromDisk(cwd);
+export async function pushFastTierBundle(): Promise<PushResult> {
+  const bundle = buildFastTierBundleFromDisk();
   const hasAnySlice =
     bundle.erWaittimes !== undefined ||
     bundle.diagnostic !== undefined ||

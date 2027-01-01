@@ -425,14 +425,15 @@ app.post('/api/push/:domain', async (c) => {
           existingBundle = null;
         }
       }
+      const hasValue = (v: unknown): boolean => v !== undefined && v !== null;
       const mergedBundle: FastTierBundle = {
         version: 1,
-        ...(existingBundle?.erWaittimes !== undefined ? { erWaittimes: existingBundle.erWaittimes } : {}),
-        ...(existingBundle?.diagnostic !== undefined ? { diagnostic: existingBundle.diagnostic } : {}),
-        ...(existingBundle?.syncStatus !== undefined ? { syncStatus: existingBundle.syncStatus } : {}),
-        ...(data.erWaittimes !== undefined ? { erWaittimes: data.erWaittimes } : {}),
-        ...(data.diagnostic !== undefined ? { diagnostic: data.diagnostic } : {}),
-        ...(data.syncStatus !== undefined ? { syncStatus: data.syncStatus } : {}),
+        ...(hasValue(existingBundle?.erWaittimes) ? { erWaittimes: existingBundle!.erWaittimes } : {}),
+        ...(hasValue(existingBundle?.diagnostic) ? { diagnostic: existingBundle!.diagnostic } : {}),
+        ...(hasValue(existingBundle?.syncStatus) ? { syncStatus: existingBundle!.syncStatus } : {}),
+        ...(hasValue(data.erWaittimes) ? { erWaittimes: data.erWaittimes } : {}),
+        ...(hasValue(data.diagnostic) ? { diagnostic: data.diagnostic } : {}),
+        ...(hasValue(data.syncStatus) ? { syncStatus: data.syncStatus } : {}),
       };
       const next = JSON.stringify(mergedBundle);
       if (existingRaw === next) {

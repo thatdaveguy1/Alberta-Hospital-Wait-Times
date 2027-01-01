@@ -181,13 +181,13 @@ describe('Fast-tier KV bundle — Worker read/write semantics', () => {
     );
     assert.equal(env.DATA_KV.puts, 1);
 
-    // Partial bundle push omitting diagnostic must preserve existing diagnostic in KV.
+    // Partial bundle push omitting diagnostic (or passing null) must preserve existing diagnostic in KV.
     const updatedEr = {
       hospitals: [{ id: 'uah', name: 'University of Alberta Hospital', waitTime: 160 }],
       lastUpdated: nowIso,
     };
     const partialRes = await app.fetch(
-      signPushRequest('fast-tier', { version: 1, erWaittimes: updatedEr }),
+      signPushRequest('fast-tier', { version: 1, erWaittimes: updatedEr, diagnostic: null }),
       env,
     );
     assert.equal(partialRes.status, 200);
@@ -260,17 +260,17 @@ describe('pushFastTierBundle + pushAllToCloudflare end-to-end signed round-trip'
     fs.writeFileSync('data-diagnostic.json', JSON.stringify(diag));
     fs.writeFileSync('data-sync-status.json', JSON.stringify(sync));
 
-    const built = buildFastTierBundleFromDisk(tmpDir);
+    const built = buildFastTierBundleFromDisk();
     assert.deepEqual(built, { version: 1, erWaittimes: er, diagnostic: diag, syncStatus: sync });
 
-    const first = await pushFastTierBundle(tmpDir);
+    const first = await pushFastTierBundle();
     assert.equal(first.success, true);
     assert.equal(first.attempts, 1);
     assert.equal(networkCalls, 1);
     assert.equal(env.DATA_KV.puts, 1);
 
     // Repeat call with unchanged files must hash-skip locally with 0 network calls and 0 KV puts.
-    const second = await pushFastTierBundle(tmpDir);
+    const second = await pushFastTierBundle();
     assert.equal(second.success, true);
     assert.equal(second.skipped, true);
     assert.equal(networkCalls, 1);
