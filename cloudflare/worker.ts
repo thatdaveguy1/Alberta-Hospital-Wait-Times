@@ -40,12 +40,69 @@ const DOMAIN_WHITELIST = new Set([
   'primary-care',
   'public-health', 'regional-inequity', 'spending',
   'sync-status',
+  // Combined 10-minute fast-tier bundle (er-waittimes + diagnostic + sync-status in 1 KV write)
+  'fast-tier',
   // Snapshot trend domains — written to SNAPSHOTS_KV, not DATA_KV
   'er-trends', 'lab-trends',
 ]);
 
 // Domains that go to SNAPSHOTS_KV instead of DATA_KV
 const SNAPSHOT_DOMAINS = new Set(['er-trends', 'lab-trends']);
+
+const FAST_TIER_KV_KEY = 'data-fast-tier';
+const FAST_TIER_FIELD_BY_DOMAIN = {
+  'er-waittimes': 'erWaittimes',
+  diagnostic: 'diagnostic',
+  'sync-status': 'syncStatus',
+} as const;
+
+type FastTierDomain = keyof typeof FAST_TIER_FIELD_BY_DOMAIN;
+
+interface FastTierBundle {
+  version?: number;
+  erWaittimes?: unknown;
+  diagnostic?: unknown;
+  syncStatus?: unknown;
+}
+
+function isFastTierDomain(domain: string): domain is FastTierDomain {
+  return Object.prototype.hasOwnProperty.call(FAST_TIER_FIELD_BY_DOMAIN, domain);
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+/**
+ * Read a fast-tier domain from the combined `data-fast-tier` KV entry (1 KV read),
+ * falling back seamlessly to legacy `data-<domain>` before the first bundled push lands.
+ */
+async function readFastTierDomain<T = unknown>(
+  kv: KVNamespace,
+  domain: FastTierDomain,
+): Promise<T | null> {
+  const rawBundle = await kv.get(FAST_TIER_KV_KEY);
+  if (rawBundle) {
+    try {
+      const parsed = JSON.parse(rawBundle) as unknown;
+      if (isRecord(parsed)) {
+        const field = FAST_TIER_FIELD_BY_DOMAIN[domain];
+        if (parsed[field] !== undefined && parsed[field] !== null) {
+          return parsed[field] as T;
+        }
+      }
+    } catch {
+      // Fall through to legacy standalone key if bundle JSON is malformed.
+    }
+  }
+  const legacyRaw = await kv.get(`data-${domain}`);
+  if (!legacyRaw) return null;
+  try {
+    return JSON.parse(legacyRaw) as T;
+  } catch {
+    return null;
+  }
+}
 
 type ErTrendsBlob = {
   all?: Record<string, unknown[]>;
@@ -83,11 +140,7 @@ async function readLabTrendsBlob(kv: KVNamespace): Promise<LabTrendsBlob | null>
 // --- Health — always HTTP 200 so uptime scripts can parse the body ---
 app.get('/api/health', async (c) => {
   try {
-    const raw = await c.env.DATA_KV.get('data-sync-status');
-    let parsed: SyncStatusLike | null = null;
-    if (raw) {
-      parsed = JSON.parse(raw) as SyncStatusLike;
-    }
+    const parsed = await readFastTierDomain<SyncStatusLike>(c.env.DATA_KV, 'sync-status');
     const health = assessDataHealth(parsed);
 
     const lastSyncTimestamp = health.lastSyncTimestamp;
@@ -170,10 +223,9 @@ app.get('/api/geo/ip', (c) => {
 
 // --- ER Wait Times ---
 app.get('/api/hospitals', async (c) => {
-  const data = await c.env.DATA_KV.get('data-er-waittimes');
-  if (!data) return c.json([]);
-  const parsed = JSON.parse(data) as { hospitals?: unknown[] };
-  return c.json(parsed.hospitals ?? []);
+  const parsed = await readFastTierDomain<{ hospitals?: unknown[] }>(c.env.DATA_KV, 'er-waittimes');
+  if (!parsed || !Array.isArray(parsed.hospitals)) return c.json([]);
+  return c.json(parsed.hospitals);
 });
 
 // --- Service Disruptions ---
@@ -189,6 +241,12 @@ app.get('/api/data/:domain', async (c) => {
   if (!DOMAIN_WHITELIST.has(domain)) {
     return c.json({ error: `Unknown domain: ${domain}` }, 404);
   }
+  if (isFastTierDomain(domain)) {
+    const parsed = await readFastTierDomain(c.env.DATA_KV, domain);
+    if (parsed === null) return c.json({ error: `No data for domain: ${domain}` }, 404);
+    c.header('Cache-Control', 'public, max-age=60, s-maxage=60');
+    return c.json(parsed);
+  }
   const data = await c.env.DATA_KV.get(`data-${domain}`);
   if (!data) return c.json({ error: `No data for domain: ${domain}` }, 404);
   c.header('Cache-Control', 'public, max-age=60, s-maxage=60');
@@ -197,11 +255,11 @@ app.get('/api/data/:domain', async (c) => {
 
 // --- Sync Status ---
 app.get('/api/sync/status', async (c) => {
-  const data = await c.env.DATA_KV.get('data-sync-status');
-  if (!data) {
+  const parsed = await readFastTierDomain(c.env.DATA_KV, 'sync-status');
+  if (!parsed) {
     return c.json({ status: 'never_run', lastSyncTimestamp: null, results: [] });
   }
-  return c.json(JSON.parse(data));
+  return c.json(parsed);
 });
 
 // --- Trends (from snapshots KV) ---
@@ -353,6 +411,78 @@ app.post('/api/push/:domain', async (c) => {
         timestamp: new Date().toISOString(),
       });
     }
+    if (domain === 'fast-tier') {
+      if (!isRecord(data)) {
+        return c.json({ error: 'Fast-tier bundle payload must be a JSON object' }, 400);
+      }
+      const existingRaw = await c.env.DATA_KV.get(FAST_TIER_KV_KEY);
+      let existingBundle: FastTierBundle | null = null;
+      if (existingRaw) {
+        try {
+          const parsedExisting = JSON.parse(existingRaw) as unknown;
+          if (isRecord(parsedExisting)) existingBundle = parsedExisting as FastTierBundle;
+        } catch {
+          existingBundle = null;
+        }
+      }
+      const hasValue = (v: unknown): boolean => v !== undefined && v !== null;
+      const mergedBundle: FastTierBundle = {
+        version: 1,
+        ...(hasValue(existingBundle?.erWaittimes) ? { erWaittimes: existingBundle!.erWaittimes } : {}),
+        ...(hasValue(existingBundle?.diagnostic) ? { diagnostic: existingBundle!.diagnostic } : {}),
+        ...(hasValue(existingBundle?.syncStatus) ? { syncStatus: existingBundle!.syncStatus } : {}),
+        ...(hasValue(data.erWaittimes) ? { erWaittimes: data.erWaittimes } : {}),
+        ...(hasValue(data.diagnostic) ? { diagnostic: data.diagnostic } : {}),
+        ...(hasValue(data.syncStatus) ? { syncStatus: data.syncStatus } : {}),
+      };
+      const next = JSON.stringify(mergedBundle);
+      if (existingRaw === next) {
+        return c.json({
+          success: true,
+          domain,
+          skipped: true,
+          keysWritten: 0,
+          timestamp: new Date().toISOString(),
+        });
+      }
+      await c.env.DATA_KV.put(FAST_TIER_KV_KEY, next);
+      return c.json({
+        success: true,
+        domain,
+        keysWritten: 1,
+        timestamp: new Date().toISOString(),
+      });
+    }
+
+    if (isFastTierDomain(domain)) {
+      const existingBundleRaw = await c.env.DATA_KV.get(FAST_TIER_KV_KEY);
+      if (existingBundleRaw) {
+        let existingBundle: FastTierBundle | null = null;
+        try {
+          const parsedExisting = JSON.parse(existingBundleRaw) as unknown;
+          if (isRecord(parsedExisting)) existingBundle = parsedExisting as FastTierBundle;
+        } catch {
+          existingBundle = null;
+        }
+        if (existingBundle) {
+          const field = FAST_TIER_FIELD_BY_DOMAIN[domain];
+          const updatedBundle: FastTierBundle = {
+            version: 1,
+            ...(existingBundle.erWaittimes !== undefined ? { erWaittimes: existingBundle.erWaittimes } : {}),
+            ...(existingBundle.diagnostic !== undefined ? { diagnostic: existingBundle.diagnostic } : {}),
+            ...(existingBundle.syncStatus !== undefined ? { syncStatus: existingBundle.syncStatus } : {}),
+            [field]: data,
+          };
+          const next = JSON.stringify(updatedBundle);
+          if (existingBundleRaw === next) {
+            return c.json({ success: true, domain, skipped: true, keysWritten: 0, timestamp: new Date().toISOString() });
+          }
+          await c.env.DATA_KV.put(FAST_TIER_KV_KEY, next);
+          return c.json({ success: true, domain, keysWritten: 1, timestamp: new Date().toISOString() });
+        }
+      }
+    }
+
     const dataKey = `data-${domain}`;
     const next = JSON.stringify(data);
     const existing = await c.env.DATA_KV.get(dataKey);

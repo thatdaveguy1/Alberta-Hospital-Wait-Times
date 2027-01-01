@@ -9,8 +9,35 @@ import {
   withCollectorLockSync,
 } from '../lib/atomicFile';
 
-const PUSH_SECRET = process.env.PUSH_SECRET ?? '';
-const CLOUDFLARE_WORKER_URL = process.env.CLOUDFLARE_WORKER_URL ?? '';
+function getPushConfig(): { pushSecret: string; workerUrl: string } {
+  return {
+    pushSecret: process.env.PUSH_SECRET ?? '',
+    workerUrl: (process.env.CLOUDFLARE_WORKER_URL ?? '').replace(/\/+$/, ''),
+  };
+}
+
+export const FAST_TIER_BUNDLE_DOMAIN = 'fast-tier' as const;
+
+export const FAST_TIER_SOURCE_FILES = {
+  erWaittimes: 'data-er-waittimes.json',
+  diagnostic: 'data-diagnostic.json',
+  syncStatus: 'data-sync-status.json',
+} as const;
+
+const FAST_TIER_CONSTITUENT_DOMAINS: ReadonlyArray<
+  readonly [keyof typeof FAST_TIER_SOURCE_FILES, string]
+> = [
+  ['erWaittimes', 'er-waittimes'],
+  ['diagnostic', 'diagnostic'],
+  ['syncStatus', 'sync-status'],
+];
+
+export interface FastTierBundle {
+  version: 1;
+  erWaittimes?: unknown;
+  diagnostic?: unknown;
+  syncStatus?: unknown;
+}
 
 function cooldownFile(): string {
   return path.join(process.cwd(), '.kv-write-cooldown.json');
@@ -211,7 +238,9 @@ export async function pushToCloudflare(domain: string, data: unknown): Promise<P
     return result;
   }
 
-  if (!CLOUDFLARE_WORKER_URL || !PUSH_SECRET) {
+  const { pushSecret, workerUrl } = getPushConfig();
+
+  if (!workerUrl || !pushSecret) {
     const result: PushResult = {
       domain,
       success: true,
@@ -226,11 +255,11 @@ export async function pushToCloudflare(domain: string, data: unknown): Promise<P
 
   const timestamp = Date.now().toString();
   const signature = crypto
-    .createHmac('sha256', PUSH_SECRET)
+    .createHmac('sha256', pushSecret)
     .update(`${domain}:${timestamp}:${body}`)
     .digest('hex');
 
-  const url = `${CLOUDFLARE_WORKER_URL}/api/push/${domain}`;
+  const url = `${workerUrl}/api/push/${domain}`;
 
   for (let attempt = 1; attempt <= 3; attempt++) {
     const controller = new AbortController();
@@ -358,13 +387,90 @@ export async function pushToCloudflare(domain: string, data: unknown): Promise<P
   return result;
 }
 
-// Push all local JSON data files to Cloudflare KV (one-shot sync)
+/**
+ * Read the three 10-minute fast-tier files (`data-er-waittimes.json`,
+ * `data-diagnostic.json`, `data-sync-status.json`) atomically under the
+ * cross-process collector lock so they can be pushed in 1 KV write.
+ */
+export function buildFastTierBundleFromDisk(): FastTierBundle {
+  const cwd = process.cwd();
+  return withCollectorLockSync(() => {
+    const bundle: FastTierBundle = { version: 1 };
+    for (const [field, filename] of Object.entries(FAST_TIER_SOURCE_FILES) as Array<
+      [keyof typeof FAST_TIER_SOURCE_FILES, string]
+    >) {
+      const filePath = path.join(cwd, filename);
+      if (!fs.existsSync(filePath)) continue;
+      try {
+        const raw = fs.readFileSync(filePath, 'utf8');
+        const parsed = JSON.parse(raw) as unknown;
+        if (parsed !== undefined && parsed !== null) {
+          bundle[field] = parsed;
+        }
+      } catch (err) {
+        console.warn(
+          `[PushClient] Skipping unreadable ${filename} in fast-tier bundle: ${
+            err instanceof Error ? err.message : String(err)
+          }`,
+        );
+      }
+    }
+    return bundle;
+  });
+}
+
+/**
+ * Push `er-waittimes`, `diagnostic`, and `sync-status` together as a single
+ * `fast-tier` KV entry (1 KV write every 10 minutes instead of 3).
+ */
+export async function pushFastTierBundle(): Promise<PushResult> {
+  const bundle = buildFastTierBundleFromDisk();
+  const hasAnySlice =
+    bundle.erWaittimes !== undefined ||
+    bundle.diagnostic !== undefined ||
+    bundle.syncStatus !== undefined;
+
+  if (!hasAnySlice) {
+    const result: PushResult = {
+      domain: FAST_TIER_BUNDLE_DOMAIN,
+      success: false,
+      attempts: 0,
+      error: 'No fast-tier data files found on disk',
+    };
+    recordOutcome(FAST_TIER_BUNDLE_DOMAIN, result);
+    return result;
+  }
+
+  const result = await pushToCloudflare(FAST_TIER_BUNDLE_DOMAIN, bundle);
+
+  // Mirror the bundled push outcome onto the constituent domains so local
+  // `/api/health` edgePush telemetry never reports stale pre-bundle timestamps.
+  try {
+    withCollectorLockSync(() => {
+      for (const [field, constituentDomain] of FAST_TIER_CONSTITUENT_DOMAINS) {
+        if (bundle[field] === undefined) continue;
+        const constituentResult: PushResult = { ...result, domain: constituentDomain };
+        persistLastPushOutcomeLocked(constituentDomain, buildOutcome(constituentResult));
+      }
+    });
+  } catch (err) {
+    console.warn(
+      `[PushClient] Failed to mirror constituent fast-tier outcomes: ${
+        err instanceof Error ? err.message : String(err)
+      }`,
+    );
+  }
+
+  return result;
+}
+
+// Push all local JSON data files to Cloudflare KV (one-shot sync).
+// Standalone daily domains push individually; fast-tier domains (`er-waittimes`,
+// `diagnostic`, `sync-status`) push together in 1 bundled KV write.
 export async function pushAllToCloudflare(): Promise<PushResult[]> {
-  const domains = [
-    'er-waittimes',
+  const standaloneDomains = [
     'disruptions',
     'surgical',
-    'diagnostic',
     'primary-care',
     'public-health',
     'regional-inequity',
@@ -373,7 +479,7 @@ export async function pushAllToCloudflare(): Promise<PushResult[]> {
 
   const results: PushResult[] = [];
 
-  for (const domain of domains) {
+  for (const domain of standaloneDomains) {
     const filePath = path.join(process.cwd(), `data-${domain}.json`);
     try {
       if (!fs.existsSync(filePath)) {
@@ -405,6 +511,20 @@ export async function pushAllToCloudflare(): Promise<PushResult[]> {
     }
   }
 
+  try {
+    results.push(await pushFastTierBundle());
+  } catch (err) {
+    const errorMsg = err instanceof Error ? err.message : String(err);
+    const result: PushResult = {
+      domain: FAST_TIER_BUNDLE_DOMAIN,
+      success: false,
+      attempts: 0,
+      error: errorMsg,
+    };
+    recordOutcome(FAST_TIER_BUNDLE_DOMAIN, result);
+    results.push(result);
+  }
+
   const successCount = results.filter(r => r.success).length;
   console.log(`[PushClient] Bulk push complete: ${successCount}/${results.length} succeeded`);
   return results;
@@ -414,7 +534,15 @@ export async function pushAllToCloudflare(): Promise<PushResult[]> {
 if (import.meta.url === `file://${process.argv[1]}`) {
   const arg = process.argv[2];
   const domain = arg === '--all' ? undefined : arg;
-  if (domain) {
+  if (domain === FAST_TIER_BUNDLE_DOMAIN) {
+    pushFastTierBundle().then(r => {
+      console.log(JSON.stringify(r, null, 2));
+      process.exit(r.success ? 0 : 1);
+    }).catch(err => {
+      console.error(err);
+      process.exit(1);
+    });
+  } else if (domain) {
     const filePath = path.join(process.cwd(), `data-${domain}.json`);
     if (!fs.existsSync(filePath)) {
       console.error(`File not found: ${filePath}`);

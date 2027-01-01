@@ -5,8 +5,6 @@
 // a check on startup) runs the daily flow if the last daily sync is older than
 // 26 hours, so a launchd calendar/codesign failure cannot freeze disruptions.
 
-import fs from "fs";
-import path from "path";
 import {
 	fetchErWaitTimes,
 	getHospitals,
@@ -16,7 +14,7 @@ import {
 	getLabSnapshots,
 	run as runAplLabWaits,
 } from "./aplLabWaitTimesFetcher";
-import { pushToCloudflare } from "./pushClient";
+import { pushFastTierBundle } from "./pushClient";
 import { pushErTrends, pushLabTrends } from "./trendsPusher";
 import { runDailySyncFlow } from "./dailySync";
 import {
@@ -27,8 +25,7 @@ import {
 } from "./syncStatus";
 import type { SyncResult } from "./types";
 
-let erIntervalId: NodeJS.Timeout | null = null;
-let labIntervalId: NodeJS.Timeout | null = null;
+let fastTierIntervalId: NodeJS.Timeout | null = null;
 let dailyFallbackIntervalId: NodeJS.Timeout | null = null;
 let dailyInFlight = false;
 
@@ -59,6 +56,8 @@ const TRENDS_MIN_INTERVAL_MS = 60 * 60 * 1000;
 // process stayed up; nothing re-fired them until the process restarted.
 export const FAST_TIER_WATCHDOG_INTERVAL_MS = 60 * 1000;
 export const FAST_TIER_OVERDUE_MS = 15 * 60 * 1000;
+/** Max wait for both ER and Lab collectors before flushing the completed slice to KV. */
+export const FAST_TIER_BUNDLE_WAIT_MS = 45 * 1000;
 let watchdogIntervalId: NodeJS.Timeout | null = null;
 let lastErFinishMs = 0;
 let lastLabFinishMs = 0;
@@ -114,66 +113,44 @@ function trackPromise<T>(promise: Promise<T>): Promise<T> {
 	return promise;
 }
 
-async function runErWaitTimesPipeline(): Promise<void> {
+let lastErSucceeded = false;
+let lastLabSucceeded = false;
+
+async function runErCollectPipeline(): Promise<void> {
 	if (shuttingDown || erInFlight) return;
 	erInFlight = true;
 	try {
-		await runErWaitTimesCycle();
+		await runErCollectCycle();
 	} finally {
 		lastErFinishMs = Date.now();
 		erInFlight = false;
 	}
 }
 
-async function runErWaitTimesCycle(): Promise<void> {
+async function runErCollectCycle(): Promise<void> {
 	if (shuttingDown) return;
 	const result = await fetchErWaitTimes();
 	recordErWaitTimesUpdate(result);
+	lastErSucceeded = result.status === "success";
+}
 
-	// On success, push fresh domain data and throttled trends BEFORE sync-status
-	// so a quota/cooldown on the status write cannot strand the new public data.
-	if (result.status === "success") {
+async function maybePushErTrends(): Promise<void> {
+	if (shuttingDown || !lastErSucceeded) return;
+	const now = Date.now();
+	if (now - lastErTrendsPushMs >= TRENDS_MIN_INTERVAL_MS) {
 		try {
-			await pushToCloudflare("er-waittimes", {
-				hospitals: getHospitals(),
-				lastUpdated: result.timestamp,
-			});
+			await pushErTrends(getSnapshots(), getHospitals());
+			lastErTrendsPushMs = now;
 		} catch (err) {
-			console.error("[Scheduler] ER domain push failed (trends + status still attempted):", err);
-		}
-
-		// Provincial/zone trend blob — throttle hourly for free-tier KV budget.
-		const now = Date.now();
-		if (now - lastErTrendsPushMs >= TRENDS_MIN_INTERVAL_MS) {
-			try {
-				await pushErTrends(getSnapshots(), getHospitals());
-				lastErTrendsPushMs = now;
-			} catch (err) {
-				console.error("[Scheduler] ER trends push failed (status still attempted):", err);
-			}
-		} else {
-			const waitMin = Math.ceil(
-				(TRENDS_MIN_INTERVAL_MS - (now - lastErTrendsPushMs)) / 60000,
-			);
-			console.log(
-				`[Scheduler] Skipping ER trends push (next in ~${waitMin}m) to conserve KV writes`,
-			);
-		}
-
-		// Publish sync-status after domain data is in KV. Lab pipeline no longer
-		// pushes sync-status (ER-only) to avoid duplicate KV writes (~144/day).
-		try {
-			await pushToCloudflare("sync-status", getSyncStatus());
-		} catch (err) {
-			console.error("[Scheduler] ER sync-status push failed:", err);
+			console.error("[Scheduler] ER trends push failed:", err);
 		}
 	} else {
-		// Failure path: still publish sync-status so the failure is visible immediately.
-		try {
-			await pushToCloudflare("sync-status", getSyncStatus());
-		} catch (err) {
-			console.error("[Scheduler] ER failure sync-status push failed:", err);
-		}
+		const waitMin = Math.ceil(
+			(TRENDS_MIN_INTERVAL_MS - (now - lastErTrendsPushMs)) / 60000,
+		);
+		console.log(
+			`[Scheduler] Skipping ER trends push (next in ~${waitMin}m) to conserve KV writes`,
+		);
 	}
 }
 
@@ -201,50 +178,87 @@ async function runDailyFallbackCheck(): Promise<void> {
 	await runDailySyncPipeline();
 }
 
-async function runLabWaitsPipeline(): Promise<void> {
+async function runLabCollectPipeline(): Promise<void> {
 	if (shuttingDown || labInFlight) return;
 	labInFlight = true;
 	try {
-		await runLabWaitsCycle();
+		await runLabCollectCycle();
 	} finally {
 		lastLabFinishMs = Date.now();
 		labInFlight = false;
 	}
 }
 
-async function runLabWaitsCycle(): Promise<void> {
+async function runLabCollectCycle(): Promise<void> {
 	if (shuttingDown) return;
 	const result = await runAplLabWaits();
 	recordLabWaitsUpdate(result);
-	// Edge sync-status is published by the ER pipeline only (KV write budget).
+	lastLabSucceeded = result.status === "success";
+}
 
-	if (result.status === "success") {
+async function maybePushLabTrends(): Promise<void> {
+	if (shuttingDown || !lastLabSucceeded) return;
+	const now = Date.now();
+	if (now - lastLabTrendsPushMs >= TRENDS_MIN_INTERVAL_MS) {
 		try {
-			const diagnosticFile = path.join(process.cwd(), "data-diagnostic.json");
-			const data = fs.readFileSync(diagnosticFile, "utf8");
-			await pushToCloudflare("diagnostic", JSON.parse(data));
+			await pushLabTrends(getLabSnapshots());
+			lastLabTrendsPushMs = now;
 		} catch (err) {
-			console.warn("[Scheduler] Failed to push diagnostic data to Cloudflare:", err);
+			console.error("[Scheduler] Lab trends push failed:", err);
 		}
-
-		// Lab trend aggregates — throttle hourly for free-tier KV budget.
-		const now = Date.now();
-		if (now - lastLabTrendsPushMs >= TRENDS_MIN_INTERVAL_MS) {
-			try {
-				await pushLabTrends(getLabSnapshots());
-				lastLabTrendsPushMs = now;
-			} catch (err) {
-				console.error("[Scheduler] Lab trends push failed:", err);
-			}
-		} else {
-			const waitMin = Math.ceil(
-				(TRENDS_MIN_INTERVAL_MS - (now - lastLabTrendsPushMs)) / 60000,
-			);
-			console.log(
-				`[Scheduler] Skipping lab trends push (next in ~${waitMin}m) to conserve KV writes`,
-			);
-		}
+	} else {
+		const waitMin = Math.ceil(
+			(TRENDS_MIN_INTERVAL_MS - (now - lastLabTrendsPushMs)) / 60000,
+		);
+		console.log(
+			`[Scheduler] Skipping lab trends push (next in ~${waitMin}m) to conserve KV writes`,
+		);
 	}
+}
+
+async function pushFastTierAndTrends(context: string): Promise<void> {
+	if (shuttingDown) return;
+	// Push live fast-tier wait times & sync-status FIRST so hourly trend
+	// retries or quota limits can never delay or starve live public wait times.
+	try {
+		await pushFastTierBundle();
+	} catch (err) {
+		console.error(`[Scheduler] Fast-tier bundle push failed (${context}):`, err);
+	}
+	await Promise.allSettled([maybePushErTrends(), maybePushLabTrends()]);
+}
+
+/**
+ * Run both 10-minute collectors (ER + Lab), publish `er-waittimes`,
+ * `diagnostic`, and `sync-status` together in a single `DATA_KV` write,
+ * and then check hourly `SNAPSHOTS_KV` trend updates.
+ */
+export async function runFastTierCycle(): Promise<void> {
+	if (shuttingDown) return;
+	let graceTimer: NodeJS.Timeout | null = null;
+
+	const erPromise = trackPromise(runErCollectPipeline());
+	const labPromise = trackPromise(runLabCollectPipeline());
+	const bothSettled = Promise.allSettled([erPromise, labPromise]);
+
+	const outcome = await Promise.race([
+		bothSettled.then(() => "settled" as const),
+		new Promise<"timeout">((resolve) => {
+			graceTimer = setTimeout(() => resolve("timeout"), FAST_TIER_BUNDLE_WAIT_MS);
+		}),
+	]);
+	if (graceTimer) clearTimeout(graceTimer);
+
+	if (outcome === "timeout") {
+		console.warn(
+			`[Scheduler] Fast-tier collector still running after ${FAST_TIER_BUNDLE_WAIT_MS}ms — flushing completed slice now.`,
+		);
+		await pushFastTierAndTrends("partial-timeout");
+		void trackPromise(bothSettled.then(() => pushFastTierAndTrends("late-settle")));
+		return;
+	}
+
+	await pushFastTierAndTrends("10m-cycle");
 }
 
 function scheduleWrapped(fn: () => Promise<void>, label: string): () => void {
@@ -262,8 +276,18 @@ function runFastTierWatchdog(): void {
 	if (shuttingDown) return;
 	const now = Date.now();
 	for (const tier of [
-		{ label: "ER wait times", inFlight: erInFlight, lastFinishMs: lastErFinishMs, rerun: runErWaitTimesPipeline },
-		{ label: "Lab waits", inFlight: labInFlight, lastFinishMs: lastLabFinishMs, rerun: runLabWaitsPipeline },
+		{
+			label: "ER wait times",
+			inFlight: erInFlight,
+			lastFinishMs: lastErFinishMs,
+			rerun: () => runErCollectPipeline().finally(() => pushFastTierAndTrends("er-watchdog")),
+		},
+		{
+			label: "Lab waits",
+			inFlight: labInFlight,
+			lastFinishMs: lastLabFinishMs,
+			rerun: () => runLabCollectPipeline().finally(() => pushFastTierAndTrends("lab-watchdog")),
+		},
 	] as const) {
 		if (!isFastTierOverdue(tier.lastFinishMs, now)) continue;
 		if (tier.inFlight) {
@@ -289,21 +313,18 @@ export async function startScheduler(): Promise<void> {
 
 	// Initial ER wait times run — fast, await so hospitals are populated before serving
 	console.log("[Scheduler] Starting initial ER wait times pipeline...");
-	await trackPromise(runErWaitTimesPipeline());
+	await trackPromise(runErCollectPipeline());
 
-	// Kick off lab waits in the background — don't block server startup
-	trackPromise(runLabWaitsPipeline()).catch((err) => {
+	// Kick off lab waits in the background, then flush all 3 fast-tier domains in 1 KV write
+	trackPromise(
+		runLabCollectPipeline().finally(() => pushFastTierAndTrends("initial-startup")),
+	).catch((err) => {
 		console.error("[Scheduler] Initial lab waits pipeline error:", err);
 	});
 
-	// Schedule ER wait times and lab waits every 10 minutes
-	erIntervalId = setInterval(
-		scheduleWrapped(runErWaitTimesPipeline, "ER wait times"),
-		10 * 60 * 1000,
-	);
-
-	labIntervalId = setInterval(
-		scheduleWrapped(runLabWaitsPipeline, "Lab waits"),
+	// Schedule combined ER + Lab fast-tier cycle every 10 minutes (1 DATA_KV write/cycle)
+	fastTierIntervalId = setInterval(
+		scheduleWrapped(runFastTierCycle, "Fast-tier (ER + Lab)"),
 		10 * 60 * 1000,
 	);
 
@@ -331,13 +352,9 @@ export async function startScheduler(): Promise<void> {
 }
 
 export function stopScheduler(): void {
-	if (erIntervalId) {
-		clearInterval(erIntervalId);
-		erIntervalId = null;
-	}
-	if (labIntervalId) {
-		clearInterval(labIntervalId);
-		labIntervalId = null;
+	if (fastTierIntervalId) {
+		clearInterval(fastTierIntervalId);
+		fastTierIntervalId = null;
 	}
 	if (watchdogIntervalId) {
 		clearInterval(watchdogIntervalId);

@@ -1,0 +1,10 @@
+# Alberta Hospital Wait Times: Owner Decisions
+
+## 2027-01-01 11:37 ABT — Bundle 10-minute fast-tier Cloudflare KV saves into one write
+
+- **Owner:** `"Filter the email and do 2"` (choosing Option 2 — combine Alberta Hospital Wait Times' three 10-minute KV saves into one combined save — plus filtering the 50% Cloudflare KV email in Gmail).
+- **Why:** Alberta Hospital Wait Times previously wrote three separate `DATA_KV` keys every 10 minutes (`data-er-waittimes`, `data-diagnostic`, and `data-sync-status` = 432 writes/day, ~474 total hospital writes/day including hourly trends and the 06:00 daily sync). Once CloudBase's 6-minute radar frame-list refresh (240 writes/day) launched on the same Cloudflare Workers Free account (1,000 daily write limit), combined steady usage reached ~714 writes/day (71.4%), triggering Cloudflare's automated 50% warning email each morning around 11:00 AM.
+- **Scope:**
+  - `src/pipelines/scheduler.ts`, `src/pipelines/pushClient.ts`, and `src/pipelines/dailySync.ts` bundle `data-er-waittimes.json`, `data-diagnostic.json`, and `data-sync-status.json` (~192 KB combined) into a single `fast-tier` push (`data-fast-tier` in `DATA_KV`), reducing 10-minute `DATA_KV` writes from 432/day to 144/day (and total account-wide writes from ~714/day [71.4%] to ~424/day [42.4%], well under the 500-write 50% alert line) without changing 10-minute hospital/lab update cadence or public API responses.
+  - `cloudflare/worker.ts` serves `/api/hospitals`, `/api/data/er-waittimes`, `/api/data/diagnostic`, `/api/data/sync-status`, `/api/sync/status`, and `/api/health` from `data-fast-tier` in 1 KV read per request, falls back to legacy per-domain keys if `data-fast-tier` has not been written yet, and merges any single-domain fast-tier push into `data-fast-tier` so standalone CLI pushes can never go stale.
+  - Deploy order: deploy `cloudflare/worker.ts` first (`npm run deploy:worker`), then rebuild and restart the local Mac server (`npm run build && launchctl kickstart -k gui/$(id -u)/com.davemini.alberta-hospital-wait-times`).

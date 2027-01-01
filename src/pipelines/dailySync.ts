@@ -14,8 +14,8 @@
 import 'dotenv/config';
 import { scrapeDisruptions } from './disruptionsScraper';
 import { runAllPipelinesWithRetry, exitCodeForResults } from './orchestrator';
-import { recordDailySyncResults, getSyncStatus } from './syncStatus';
-import { pushToCloudflare, pushAllToCloudflare } from './pushClient';
+import { recordDailySyncResults } from './syncStatus';
+import { pushAllToCloudflare } from './pushClient';
 import type { SyncResult } from './types';
 
 // Shared daily-sync logic. Exported so the server's manual triggerDailySync() can
@@ -33,23 +33,19 @@ export async function runDailySyncFlow(): Promise<SyncResult[]> {
   const orchestratorResults = await runAllPipelinesWithRetry();
   results.push(...orchestratorResults);
 
-  // 3. Persist the rolled-up sync status to disk.
+  // 3. Persist the rolled-up sync status to disk before pushing so the bundled
+  //    fast-tier KV entry carries the fresh daily sync results too.
   recordDailySyncResults(results);
 
-  // 4. Bulk-push every updated domain data file to Cloudflare KV. This covers
-  //    all 15 domains written by the orchestrator's pipelines (including
-  //    `disruptions` from the scraper). `sync-status` is pushed separately below — it is not a
-  //    data domain and is not in pushAllToCloudflare's domain list.
+  // 4. Bulk-push every updated standalone daily domain plus the combined
+  //    fast-tier bundle (`er-waittimes` + `diagnostic` + `sync-status` in 1 KV write).
   try {
     const pushResults = await pushAllToCloudflare();
     const pushOk = pushResults.filter(r => r.success).length;
-    console.log(`[DailySync] Bulk KV push: ${pushOk}/${pushResults.length} domains succeeded`);
+    console.log(`[DailySync] Bulk KV push: ${pushOk}/${pushResults.length} targets succeeded`);
   } catch (err) {
     console.warn('[DailySync] Bulk KV push failed:', err);
   }
-
-  // 5. Push the fresh sync-status to KV.
-  await pushToCloudflare('sync-status', getSyncStatus());
 
   const successCount = results.filter(r => r.status === 'success').length;
   console.log(`[DailySync] Daily sync complete: ${successCount}/${results.length} pipelines succeeded`);

@@ -60,8 +60,8 @@ Manual data overrides are handled via `data-disruption-overrides.json` — an in
 ## Cloudflare Deployment
 
 The Cloudflare Worker (`cloudflare/worker.ts`) is a thin read layer:
-- GET endpoints read from KV
-- POST `/api/push/:domain` (HMAC-authenticated) writes to KV
+- GET endpoints read from KV (`er-waittimes`, `diagnostic`, and `sync-status` share the bundled `data-fast-tier` entry with seamless fallback to legacy per-domain keys)
+- POST `/api/push/:domain` (HMAC-authenticated) writes to KV (`fast-tier` writes all three 10-minute feeds in 1 KV put; deploy Worker before restarting the local Mac server when changing push domains)
 - No scraping, no cron triggers, no business logic
 
 The Mac mini pushes data to KV after each pipeline run. If push fails, local JSON is still correct and the next run will re-push.
